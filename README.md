@@ -57,8 +57,15 @@ window refilling at its reset, draining the live window that resets soonest. It 
 the highest pace that is not short.
 
 ```python
-from quotapilot import forecast, pace_band
+from datetime import datetime, timedelta, timezone
 
+from quotapilot import Account, forecast, pace_band
+
+now = datetime(2026, 11, 18, 12, 0, tzinfo=timezone.utc)
+accounts = [
+    Account("work", used_pct=80, reset=now + timedelta(hours=20)),
+    Account("personal", used_pct=10, reset=now + timedelta(hours=100)),
+]
 view = forecast(accounts, 1.0, now)
 print(view["mode"], view["lost_units"], view["dry_at"], view["dry_hours"])
 for row in view["accounts"]:
