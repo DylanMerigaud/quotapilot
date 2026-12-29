@@ -588,3 +588,32 @@ def test_a_now_within_the_tolerance_reports_the_values_of_its_own_pick():
     assert r["value_pct"] == pytest.approx(99, abs=0.5) and r["clears_pct"] == pytest.approx(99)
     assert r["share"] == pytest.approx(r["value_pct"] / r["clears_pct"], abs=0.01)
     assert r["now_value_pct"] is not None
+
+
+def _shared_expiry_pool():
+    accounts = [
+        Account("A", 100, h(25)),
+        Account("B", 60, h(150)),
+        Account("C", 100, h(31)),
+        Account("D", 99, h(120)),
+    ]
+    return accounts, [Credit(n, "c", "full", h(64)) for n in "ABCD"]
+
+
+def test_credits_sharing_one_expiry_are_planned_in_the_order_that_serves_most():
+    accounts, credits = _shared_expiry_pool()
+    rows = {r["account"]: r for r in plan(accounts, credits, 4.2, mode="short")["credits"]}
+    # planned in account order, A takes "now" and C, whose natural reset comes later, is left
+    # with a window the pool cannot drain before expiry
+    assert rows["C"]["decision"] == "now" and rows["A"]["decision"] == "planned"
+    assert all(r["clears_pct"] == pytest.approx(99, abs=0.5) for r in rows.values())
+    assert [r["account"] for r in plan(accounts, credits, 4.2, mode="short")["credits"]] == list(
+        "ABCD"
+    )
+
+
+def test_an_order_that_serves_no_more_leaves_the_account_order():
+    accounts = [Account("A", 100, h(96)), Account("B", 100, h(96))]
+    credits = [Credit(n, "c", "full", h(300)) for n in "AB"]
+    rows = plan(accounts, credits, 1.5, mode="short")["credits"]
+    assert rows[0]["decision"] == "now" and rows[1]["decision"] == "planned"

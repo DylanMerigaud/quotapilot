@@ -15,7 +15,8 @@ from __future__ import annotations
 
 import math
 from datetime import datetime, timedelta, timezone
-from typing import Any, Callable, Sequence, Tuple
+from itertools import groupby
+from typing import Any, Callable, List, Sequence, Tuple
 
 from .core import (
     DEFAULT,
@@ -444,6 +445,54 @@ def _next_reset_h(reset: datetime, at: datetime, config: Config) -> float:
     return _hours(r - at)
 
 
+# One partial order: the credits picked, the spends so far, each picked credit's choice.
+_Path = Tuple[Tuple[int, ...], List[Spend], List["dict[str, Any]"]]
+# Orders kept at each depth of `_order`: every order of up to 4 credits, a beam beyond.
+_ORDER_BEAM = 24
+
+
+def _order(
+    credits: Sequence[Credit],
+    choose: Callable[[Credit, Sequence[Spend]], dict[str, Any]],
+    planned: Sequence[Spend],
+    served: Callable[[Sequence[Spend]], float],
+    tie: float,
+) -> list[tuple[Credit, dict[str, Any]]]:
+    """Plan the credits of one expiry in the order whose plan serves most.
+
+    Each credit still picks its own moment given the spends planned before it (`choose`), so who
+    picks first changes what the others can get. Every order is tried, equal sets of spends are
+    merged and at most `_ORDER_BEAM` go one level deeper. Among the plans within `tie` of the
+    best: the one spending fewer credits, then the order closest to the one given.
+    """
+    memo: dict[tuple[int, frozenset[Spend]], dict[str, Any]] = {}
+    paths: list[_Path] = [((), list(planned), [])]
+    for _ in credits:
+        merged: dict[tuple[frozenset[int], frozenset[Spend]], _Path] = {}
+        for order, spends, results in sorted(paths, key=lambda p: p[0]):
+            for i, c in enumerate(credits):
+                if i in order:
+                    continue
+                key = (i, frozenset(spends))
+                if key not in memo:
+                    memo[key] = choose(c, spends)
+                res = memo[key]
+                new = spends if res["at"] is None else [*spends, (c.account, res["at"], c.kind)]
+                merged.setdefault(
+                    (frozenset((*order, i)), frozenset(new)),
+                    ((*order, i), new, [*results, res]),
+                )
+        paths = list(merged.values())
+        if len(paths) > _ORDER_BEAM:
+            paths = sorted(paths, key=lambda p: (-served(p[1]), p[0]))[:_ORDER_BEAM]
+    if len(paths) > 1:
+        totals = {p[0]: served(p[1]) for p in paths}
+        best = max(totals.values())
+        paths = [p for p in paths if totals[p[0]] >= best - tie]
+    order, _, results = min(paths, key=lambda p: (len(p[1]), p[0]))
+    return [(credits[i], res) for i, res in zip(order, results)]
+
+
 def plan_credits(
     accounts: Sequence[Account],
     credits: Sequence[Credit],
@@ -461,7 +510,9 @@ def plan_credits(
     mean 1.0) from the window with the soonest reset. The value of a spend is the extra points
     served over the horizon; what it CLEARS is the points it gives back (the window's used
     points at that moment); its share is value over clears. Credits are planned in order of
-    expiry and each plan counts the spends planned before it.
+    expiry and each plan counts the spends planned before it. The full credits sharing one expiry
+    are planned in the order whose whole plan serves most (within `plan_tie_pct`: the plan
+    spending fewer, then account order), before the secondary credits of that expiry.
 
     A full credit, in order. Not usable: keep. Outside `credit_expiry_margin_h` of its expiry
     and the pool in surplus (`mode` is "surplus", or none is passed and the plan's own one week
@@ -516,54 +567,46 @@ def plan_credits(
     horizon = timedelta(hours=config.plan_horizon_h)
     week = timedelta(hours=config.week_hours)
     surplus: bool | None = None
-    for c in live:
+
+    def end_of(c: Credit) -> datetime:
+        return min(now + horizon, c.expires + week)
+
+    def gate(c: Credit, row: dict[str, Any]) -> bool:
+        """True when `c` goes to the simulation; else `row` says why it does not."""
+        nonlocal surplus
         a = by_name.get(c.account)
         full = c.kind == "full"
-        row: dict[str, Any] = {
-            "account": c.account,
-            "id": c.id,
-            "kind": c.kind,
-            "expires": _iso(c.expires),
-            "decision": "unknown",
-            "planned_at": None,
-            "value_pct": 0.0,
-            "now_value_pct": None,
-            "reason": "account_unread",
-            "hours_to_reset_at_plan": None,
-            "hours_to_expiry": round(_hours(c.expires - now), 1),
-            "clears_pct": None,
-            "share": None,
-            "now_since": None,
-        }
-        rows.append(row)
-        win = _window(a, not full) if a is not None else None
-        if win is None:
-            continue
+        if a is None or _window(a, not full) is None:
+            return False
         if not c.usable:
             row.update(decision="keep", reason="not_usable")
-            continue
-        if not full and sec is None:
-            row.update(decision="fallback", reason="no_secondary_history")
-            continue
-        assert a is not None
-        if full:
+            return False
+        if not full:
+            if sec is None:
+                row.update(decision="fallback", reason="no_secondary_history")
+                return False
+            why = _secondary_gate(a, accounts, secondary_pace, now, config)
+        else:
+            why = None
             if _hours(c.expires - now) > config.credit_expiry_margin_h:
                 if surplus is None:
                     surplus = (mode or _baseline_mode(main, now, config)) == "surplus"
                 if surplus:
-                    row.update(decision="keep", reason="pool_surplus")
-                    continue
-        else:
-            gate = _secondary_gate(a, accounts, secondary_pace, now, config)
-            if gate is not None:
-                row.update(decision="keep", reason=gate)
-                continue
-        end = min(now + horizon, c.expires + week)
+                    why = "pool_surplus"
+        if why is not None:
+            row.update(decision="keep", reason=why)
+            return False
+        return True
+
+    def choose(c: Credit, spends_in: Sequence[Spend]) -> dict[str, Any]:
+        full = c.kind == "full"
+        a = by_name[c.account]
+        win = _window(a, not full)
+        assert win is not None
+        end = end_of(c)
         if full:
             track = main
             blocked = None
-            now_spent = win[1] >= config.spent_pct
-            spends_in = planned_full
         else:
             assert sec is not None
             track = sec
@@ -576,9 +619,11 @@ def plan_credits(
                 i = min(len(mask) - 1, max(0, round(_hours(t - now) / config.plan_step_h)))
                 return mask[i]
 
-            now_spent = win[1] >= config.spent_pct
-            spends_in = planned_all
-        res = _choose(track, c, spends_in, end, now_spent, c.kind, blocked)
+        now_spent = win[1] >= config.spent_pct
+        return _choose(track, c, spends_in, end, now_spent, c.kind, blocked)
+
+    def record(c: Credit, row: dict[str, Any], res: dict[str, Any]) -> None:
+        full = c.kind == "full"
         at = res["at"]
         reason = res["reason"]
         if not full and res["decision"] == "now":
@@ -593,13 +638,50 @@ def plan_credits(
             share=None if res["share"] is None else round(res["share"], 2),
         )
         if at is not None:
-            _, _, reset = win
-            row["hours_to_reset_at_plan"] = round(_next_reset_h(reset, at, config), 1)
+            win = _window(by_name[c.account], not full)
+            assert win is not None
+            row["hours_to_reset_at_plan"] = round(_next_reset_h(win[2], at, config), 1)
             planned_all.append((c.account, at, c.kind))
             if full:
                 planned_full.append((c.account, at, "full"))
         if res["decision"] == "now":
             row["now_since"] = _now_since(row, previous, now)
+
+    for _expires, group in groupby(live, key=lambda x: x.expires):
+        fulls: list[Credit] = []
+        others: list[Credit] = []
+        pending: dict[int, dict[str, Any]] = {}
+        for c in group:
+            row: dict[str, Any] = {
+                "account": c.account,
+                "id": c.id,
+                "kind": c.kind,
+                "expires": _iso(c.expires),
+                "decision": "unknown",
+                "planned_at": None,
+                "value_pct": 0.0,
+                "now_value_pct": None,
+                "reason": "account_unread",
+                "hours_to_reset_at_plan": None,
+                "hours_to_expiry": round(_hours(c.expires - now), 1),
+                "clears_pct": None,
+                "share": None,
+                "now_since": None,
+            }
+            rows.append(row)
+            if gate(c, row):
+                pending[id(c)] = row
+                (fulls if c.kind == "full" else others).append(c)
+        if fulls:
+            end = end_of(fulls[0])
+
+            def served(spends: Sequence[Spend], _end: datetime = end) -> float:
+                return main.sim(_end, spends).consumed
+
+            for c, res in _order(fulls, choose, planned_full, served, config.plan_tie_pct):
+                record(c, pending[id(c)], res)
+        for c in others:
+            record(c, pending[id(c)], choose(c, planned_all))
     return {
         "credits": rows,
         "forecast": _week(main, planned_full, rows, now, config),

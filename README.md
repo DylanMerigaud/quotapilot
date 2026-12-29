@@ -121,7 +121,8 @@ the account hitting its ceiling, each natural reset, each spend already planned,
 chance before expiry. A plan under
 `plan_min_value_pct` (10 points) is never made; candidates within `plan_tie_pct` of the best are
 ties, settled toward the later moment (see below). Credits are planned in order of expiry
-and each plan counts the spends planned before it. The result also carries a week `forecast` with
+and each plan counts the spends planned before it. Full resets sharing one expiry are planned in
+the order whose whole plan serves most. The result also carries a week `forecast` with
 and without the planned credits (`covered_hours`, `covered_by`).
 
 A full reset keeps the natural reset date of the account (measured on Claude accounts in

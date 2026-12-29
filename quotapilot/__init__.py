@@ -18,7 +18,7 @@ from .snapshot import Snapshot, merge
 from .snapshot import dumps as snapshot_dumps
 from .snapshot import loads as snapshot_loads
 
-__version__ = "0.5.0"
+__version__ = "0.5.1"
 
 __all__ = [
     "Account",

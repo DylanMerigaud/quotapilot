@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.5.1
+
+- `plan_credits`: full reset credits sharing one expiry were planned one by one in account order,
+  so the first account took the best moment even when another needed it more, and the last one
+  could be left recovering a third of a window. The orders are now compared and the plan that
+  serves most is kept (equal plans: the one spending fewer, then account order).
+
 ## 0.5.0
 
 - The smart rule of `plan_credits`: a reset is spent only when it buys something. Three defaults
